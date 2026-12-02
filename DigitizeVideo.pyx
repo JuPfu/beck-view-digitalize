@@ -50,6 +50,8 @@ from datetime import datetime
 
 from libc.string cimport memcpy
 
+import json
+import math
 import platform
 import logging
 import multiprocessing
@@ -86,21 +88,177 @@ LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 # Suspect captures are written as frameNNNNNx_SUSPECT.png.
 DESCRIPTOR_COLUMNS = 4
 
-# d_min: earliest delay after the trigger at which a camera frame is taken as "the current film
-# frame". A frame that arrives sooner was exposed while the rotating shutter still covered the lens.
-# d_min = E (exposure) + R (sensor read-out, a rolling shutter exposes the rows one after the other)
-#         + transfer and driver time of the camera.
-# The default is an UNCALIBRATED upper estimate: E 8 ms + R <= one camera period (33 ms) + transfer
-# <= 33 ms = about 75 ms. Errors are not symmetric: a d_min that is too small silently lets frames
-# through that were still (partly) covered; a d_min that is too large only costs margin of the open
-# phase, which is ample at slow projector speeds (see _check_budget, it warns when the margin is
-# gone). Determine the real value with d_min_from_images.py and pass it as capture_min_delay_ms. It
-# belongs to the camera setup (camera, resolution, exposure, fps, USB, computer), not to the film or
-# the projector speed.
-DEFAULT_CAPTURE_MIN_DELAY_MS = 60.0
+# ---------------------------------------------------------------------------------------------
+# Rest-window timing model (calculation: dmin.ods)
+#
+#   T_p   = 1 / projector_fps                      projector cycle
+#   W     = T_p * (1 - angle / 360)                lens open (film at rest)
+#   dmin  = E + R                                  exposure + sensor read-out (rolling shutter), 0 = global shutter
+#   L     = W - dmin - safety_margin               span in which an exposure may START
+#   guaranteed = floor(L * camera_fps)             frames that are inside L whatever the camera phase
+#   possible   = guaranteed + 1                    (best phase)
+#   transport_ok: data_transport_duration < 1 / camera_fps   (USB keeps up with the camera)
+#
+# The trigger marks the start of the open phase. The camera runs free; the grabber stamps each frame
+# with its ARRIVAL time, which lies data_transport_duration after the end of its exposure. A frame is
+# therefore taken if it arrives between
+#   d_min  = E + R + transport + safety_margin / 2     (exposure began after the lens opened)
+#   latest = W + transport - safety_margin / 2         (exposure ended before the lens closed)
+# i.e. within an arrival window of length L. The safety margin is split to both ends because the
+# trigger timestamp may lag behind the real shutter edge (debounce, poller) and the arrival stamp
+# jitters. Errors are not symmetric: a frame that is accepted too early or too late is partly
+# covered by the shutter and is flagged SUSPECT.
+#
+# Command line: camera_fps, projector_fps. File ~/.beck-view-digitize.json (seconds, degrees):
+#   camera_exposure              E, number or "1/125"
+#   data_transport_duration      transfer + driver time of ONE camera frame
+#                                (default 1/400 s = 1 MB compressed MJPG over USB3)
+#   safety_margin                jitter reserve
+#   rotating_shutter_angle       degrees of the cycle the lens is covered
+#   rotating_shutter_readout_time  R, sensor read-out time (0 for a global shutter)
+#   fourcc                       camera pixel format: "MJPG", "H264" or "" ("" = leave the camera as it is)
+# ---------------------------------------------------------------------------------------------
+CONFIG_FILE_NAME = ".beck-view-digitize.json"
+DEFAULT_PROJECTOR_FPS = 18
+DEFAULT_EXPOSURE_S = 1.0 / 125.0
+DEFAULT_DATA_TRANSPORT_S = 1.0 / 400.0
+DEFAULT_SAFETY_MARGIN_S = 0.001
+DEFAULT_READOUT_S = 0.0
+DEFAULT_FOURCC = "MJPG"
+# allowed values of "fourcc"; "" = CAP_PROP_FOURCC is not touched. A FOURCC code has exactly 4
+# characters, so the H.264 code is "H264"; the spellings "H.264" and "H.124" are accepted as aliases.
+FOURCC_ALLOWED = ("MJPG", "H264", "")
+_FOURCC_ALIASES = {"H.264": "H264", "H.124": "H264"}
 
 # width of the shutter blade in degrees (the lens is covered by it during film transport)
 DEFAULT_SHUTTER_DEGREES = 70.0
+
+
+def _parse_seconds(value):
+    """A number of seconds, or a fraction string such as "1/125"."""
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a number")
+    if isinstance(value, (int, float)):
+        v = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if "/" in text:
+            num, den = text.split("/", 1)
+            v = float(num) / float(den)
+        else:
+            v = float(text)
+    else:
+        raise ValueError(f"unsupported type {type(value).__name__}")
+    if not math.isfinite(v):
+        raise ValueError("not a finite number")
+    return v
+
+
+def _parse_fourcc(value) -> str:
+    """Normalize the "fourcc" setting; raises ValueError for anything but MJPG, H264 or ''."""
+    if not isinstance(value, str):
+        raise ValueError(f"must be a string, one of {', '.join(repr(v) for v in FOURCC_ALLOWED)}")
+    text = value.strip().upper()
+    text = _FOURCC_ALIASES.get(text, text)
+    if text not in FOURCC_ALLOWED:
+        raise ValueError(f"allowed values: {', '.join(repr(v) for v in FOURCC_ALLOWED)}")
+    return text
+
+
+# json key -> (result key, default, lower limit (inclusive), upper limit (exclusive), what is wrong)
+_CONFIG_KEYS = {
+    "camera_exposure":               ("exposure", DEFAULT_EXPOSURE_S, 1e-6, 1.0, "must be in 1 us .. 1 s"),
+    "data_transport_duration":       ("transport", DEFAULT_DATA_TRANSPORT_S, 0.0, 1.0, "must be in 0 .. 1 s"),
+    "safety_margin":                 ("margin", DEFAULT_SAFETY_MARGIN_S, 0.0, 1.0, "must be in 0 .. 1 s"),
+    "rotating_shutter_angle":        ("shutter_degrees", DEFAULT_SHUTTER_DEGREES, 0.0, 360.0, "must be in 0 .. <360 degrees"),
+    "rotating_shutter_readout_time": ("readout", DEFAULT_READOUT_S, 0.0, 1.0, "must be in 0 .. 1 s"),
+}
+
+
+def load_digitize_config(path=None, logger=None) -> dict:
+    """
+    Read the rarely changed timing parameters from ~/.beck-view-digitize.json.
+
+    Missing file -> defaults. A missing key -> default for that key. An invalid value -> error
+    message and default for that key. Unknown keys are reported (typos). Never raises.
+    """
+    log = logger or logging.getLogger(__name__)
+    cfg_path = Path(path) if path is not None else Path.home() / CONFIG_FILE_NAME
+    result = {name: default for name, default, _lo, _hi, _msg in _CONFIG_KEYS.values()}
+    result["fourcc"] = DEFAULT_FOURCC
+    result["path"] = None
+
+    if not cfg_path.is_file():
+        log.info(f"No {cfg_path} found - using the default timing parameters")
+        return result
+
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            raise ValueError("top level must be a JSON object")
+    except Exception as e:
+        log.error(f"Cannot read {cfg_path}: {e} - using the default timing parameters")
+        return result
+
+    result["path"] = str(cfg_path)
+    for key, value in raw.items():
+        if key == "fourcc":
+            try:
+                result["fourcc"] = _parse_fourcc(value)
+                if isinstance(value, str) and value.strip().upper() in _FOURCC_ALIASES:
+                    log.warning(f"{cfg_path}: fourcc {value!r} read as 'H264' (a FOURCC code has 4 characters)")
+            except Exception as e:
+                log.error(f"{cfg_path}: invalid fourcc={value!r} ({e}) - using default {DEFAULT_FOURCC!r}")
+            continue
+        spec = _CONFIG_KEYS.get(key)
+        if spec is None:
+            log.warning(f"{cfg_path}: unknown key '{key}' ignored (known: fourcc, {', '.join(_CONFIG_KEYS)})")
+            continue
+        name, default, lo, hi, msg = spec
+        try:
+            v = _parse_seconds(value)
+            if not (lo <= v < hi):
+                raise ValueError(msg)
+            result[name] = v
+        except Exception as e:
+            log.error(f"{cfg_path}: invalid {key}={value!r} ({e}) - using default {default}")
+    return result
+
+
+def compute_budget(cycle: float, period: float, exposure: float, readout: float,
+                   margin: float, shutter_degrees: float) -> dict:
+    """
+    Rest-window budget (see the model description at the top of this file).
+
+    cycle   projector cycle T_p in s (nominal 1/projector_fps or measured)
+    period  camera frame period in s (nominal 1/camera_fps or measured)
+    Returns open/dark time, d_min = E + R, window L, guaranteed / possible frames and the
+    highest projector speed that still guarantees one frame.
+    """
+    open_fraction = (360.0 - shutter_degrees) / 360.0
+    t_open = open_fraction * cycle
+    dmin = exposure + readout
+    window = t_open - dmin - margin
+    if window < 0.0:
+        guaranteed = 0
+        possible = 0
+    else:
+        guaranteed = int(math.floor(window / period + 1e-9))
+        possible = guaranteed + 1
+    return {
+        "open_fraction": open_fraction,
+        "cycle": cycle,
+        "period": period,
+        "t_open": t_open,
+        "t_dark": cycle - t_open,
+        "dmin": dmin,
+        "window": window,
+        "guaranteed": guaranteed,
+        "possible": possible,
+        "max_projector_fps": open_fraction / (dmin + margin + period),
+    }
+
 
 # A capture that starts later than this (s) after the earliest moment its frame could be selected
 # (trigger + d_min) is logged: the capture thread is behind. About one camera period.
@@ -132,7 +290,14 @@ cdef class DigitizeVideo:
         int frame_multiplier
         int chunk_size              # images (not film frames) per buffer / per worker task
         int camera_fps              # fps of camera
-        int capture_min_delay_ms    # delay after capture trigger is recognized
+        double projector_fps        # nominal fps of the projector (command line)
+        # timing model parameters from ~/.beck-view-digitize.json (s, angle in degrees)
+        double exposure_s           # base exposure E (bracketing: E, E/2, 2E)
+        double data_transport_duration  # camera -> computer for one frame
+        double safety_margin
+        double shutter_degrees
+        double readout_time         # R, sensor read-out (0 = global shutter)
+        object fourcc               # str: "MJPG", "H264" or "" (do not set CAP_PROP_FOURCC)
         bint settings
         bint gui
 
@@ -167,17 +332,13 @@ cdef class DigitizeVideo:
         object _frame_cond              # threading.Condition protecting the ring
         object _cap_lock                # serializes cap.grab()/retrieve() and cap.set()
         long _grab_seq                  # sequence number of the newest frame
-        double capture_min_delay        # s: d_min, earliest arrival after the trigger that counts
-        double capture_window           # s after d_min within which a frame must arrive
+        double capture_min_delay        # s: d_min, earliest arrival after the trigger that counts (calculated)
+        double capture_window           # s after d_min within which a frame must arrive (stall detector)
         double open_fraction            # share of a projector cycle with the lens open
-        double capture_readout          # s: sensor read-out time R of the camera; < 0: use one camera period
-        bint _readout_is_default        # True: R was not configured (conservative default)
         double max_exposure             # s: longest exposure time E in use
-        double _usable_window           # s: T_open - E - R from the live cycle; < 0: not known yet
-        bint _default_dmin_warned       # the "uncalibrated d_min at this speed" warning was logged
-        bint _min_delay_is_default      # True: d_min was not configured (uncalibrated default)
+        double _arrival_window          # s: L = T_open - E - R - safety_margin from the live cycle; < 0: not known yet
         object _trig_hist               # last trigger timestamps (cycle estimate)
-        long _budget_warned_at          # film frame of the last budget warning
+        object _warn_at                 # warning key -> film frame of the last such warning
         double capture_timeout          # s: longest wait for a frame after a trigger
         int bracket_settle_frames       # frames to skip after an exposure change
         int ring_size
@@ -250,28 +411,18 @@ cdef class DigitizeVideo:
         self.settings = bool(args.settings)
         self.gui = bool(args.gui)
 
-        # frame selection (optional attributes of args; defaults are placeholders to be tuned
-        # to the real rest time of the film frame in front of the camera)
-        min_delay_ms = getattr(args, "capture_min_delay_ms", None)
-        self._min_delay_is_default = min_delay_ms is None
-        if min_delay_ms is None:
-            min_delay_ms = DEFAULT_CAPTURE_MIN_DELAY_MS
-        self.capture_min_delay = max(0.0, float(min_delay_ms)) / 1000.0
-        # capture_window_ms is counted from d_min: a frame arriving later than d_min + window is LATE
-        # (60 ms = one camera period plus jitter; it only trips when the camera stalls)
+        # frame selection: d_min and the latest arrival are calculated from the timing model
+        # (initialize_timing_model / check_timing_budget), not configured.
+        # capture_window_ms is a stall detector counted from d_min: a frame arriving later than
+        # d_min + window is LATE (60 ms = one camera period plus jitter; it only trips when the camera stalls)
         self.capture_window = float(getattr(args, "capture_window_ms", 60.0)) / 1000.0
-        shutter_deg = float(getattr(args, "shutter_degrees", DEFAULT_SHUTTER_DEGREES))
-        self.open_fraction = min(0.95, max(0.05, (360.0 - shutter_deg) / 360.0))
-        # R: time the (rolling shutter) sensor needs to read out all rows. Not configured -> the
-        # measured camera frame period is used (R cannot be longer), which is cautious.
-        readout_ms = getattr(args, "capture_readout_ms", None)
-        self._readout_is_default = readout_ms is None
-        self.capture_readout = -1.0 if readout_ms is None else max(0.0, float(readout_ms)) / 1000.0
-        self._usable_window = -1.0
-        self._default_dmin_warned = False
+        self.projector_fps = float(getattr(args, "projector_fps", None) or DEFAULT_PROJECTOR_FPS)
+        self.capture_min_delay = 0.0
+        self.open_fraction = 0.0
+        self._arrival_window = -1.0
         self.max_exposure = 0.0
         self._trig_hist = deque(maxlen=9)
-        self._budget_warned_at = -1000
+        self._warn_at = {}
         self.capture_timeout = float(getattr(args, "capture_timeout_ms", 150.0)) / 1000.0
         self.bracket_settle_frames = int(getattr(args, "bracket_settle_frames", 2))
         self.ring_size = int(getattr(args, "frame_ring_size", 12))
@@ -287,11 +438,13 @@ cdef class DigitizeVideo:
         # logging
         self.initialize_logging()
 
-        # capture settings & buffers
+        # timing model parameters, exposures, camera, then the budget check (needs the camera's real fps)
+        self.initialize_timing_model()
         self.initialize_bracketing()
         self.max_exposure = self._max_exposure_s()
         self.initialize_camera()
         self.log_camera_properties()
+        self.check_timing_budget()
         self.initialize_grabber()
         self.initialize_threads()
         self.initialize_process_pool()
@@ -316,6 +469,101 @@ cdef class DigitizeVideo:
 
         self.register_signal_handlers()
 
+
+    def initialize_timing_model(self) -> None:
+        """Validate camera_fps / projector_fps and read the timing parameters from the config file."""
+        if self.camera_fps <= 0:
+            raise ValueError(f"camera_fps must be > 0, got {self.camera_fps}")
+        if self.projector_fps <= 0:
+            raise ValueError(f"projector_fps must be > 0, got {self.projector_fps}")
+
+        cfg = load_digitize_config(logger=self.logger)
+        self.exposure_s = cfg["exposure"]
+        self.data_transport_duration = cfg["transport"]
+        self.safety_margin = cfg["margin"]
+        self.shutter_degrees = cfg["shutter_degrees"]
+        self.readout_time = cfg["readout"]
+        self.fourcc = cfg["fourcc"]
+        self.logger.info(
+            f"Timing parameters ({cfg['path'] or 'defaults'}): exposure {self.exposure_s * 1000:.2f} ms, "
+            f"read-out R {self.readout_time * 1000:.2f} ms, data transport {self.data_transport_duration * 1000:.2f} ms, "
+            f"safety margin {self.safety_margin * 1000:.2f} ms, rotating shutter {self.shutter_degrees:.0f} deg, "
+            f"fourcc {self.fourcc!r}"
+        )
+
+    def check_timing_budget(self) -> None:
+        """
+        Calculate d_min and the arrival window from the nominal camera and projector speed, log the
+        result and report configurations that cannot work (ERROR) or do not guarantee a frame (WARNING).
+        Nothing here stops the program; every frame that misses the window is flagged SUSPECT later.
+        """
+        period = 1.0 / self.camera_fps
+        cycle = 1.0 / self.projector_fps
+        E = self.max_exposure
+        R = self.readout_time
+        tr = self.data_transport_duration
+        m = self.safety_margin
+        b = compute_budget(cycle, period, E, R, m, self.shutter_degrees)
+
+        self.open_fraction = b["open_fraction"]
+        self._arrival_window = b["window"]
+        # arrival of the chosen frame: exposure E + read-out R + transport after the lens opened,
+        # half of the safety margin at each end of the arrival window (see top of file)
+        self.capture_min_delay = b["dmin"] + tr + m / 2.0
+
+        self.logger.info(
+            f"Rest window model: projector {self.projector_fps:g} fps (cycle {cycle * 1000:.1f} ms): lens open "
+            f"{b['t_open'] * 1000:.1f} ms, covered {b['t_dark'] * 1000:.1f} ms; camera {self.camera_fps} fps "
+            f"(period {period * 1000:.1f} ms); dmin = E + R = {b['dmin'] * 1000:.1f} ms (longest exposure "
+            f"{E * 1000:.1f} ms); window L = {b['window'] * 1000:.1f} ms; frames per film frame: "
+            f"{b['guaranteed']} guaranteed, up to {b['possible']}; "
+            f"d_min (arrival after trigger) {self.capture_min_delay * 1000:.1f} ms; "
+            f"highest projector speed with a guaranteed frame: {b['max_projector_fps']:.1f} fps"
+        )
+
+        # what the camera really runs at (backends may report 0 or -1 when they do not know)
+        try:
+            reported = float(self.cap.get(cv2.CAP_PROP_FPS))
+        except Exception:
+            reported = 0.0
+        if reported > 0 and abs(reported - self.camera_fps) > 1.0:
+            self.logger.warning(
+                f"Camera reports {reported:g} fps, but camera_fps is {self.camera_fps}: the model uses "
+                f"{self.camera_fps}; the live check measures the real frame rate"
+            )
+
+        if E > period:
+            self.logger.error(
+                f"Exposure {E * 1000:.1f} ms is longer than the camera frame period {period * 1000:.1f} ms: the camera "
+                f"cannot deliver {self.camera_fps} fps. Shorten camera_exposure or lower camera_fps"
+                + (" (with bracketing the longest exposure is twice camera_exposure)" if self.bracketing else "")
+            )
+        if R > period:
+            self.logger.error(
+                f"Sensor read-out R {R * 1000:.1f} ms is longer than the camera frame period {period * 1000:.1f} ms: "
+                f"check rotating_shutter_readout_time (it belongs to the camera mode in use)"
+            )
+        if tr >= period:
+            self.logger.error(
+                f"Data transport {tr * 1000:.1f} ms is not shorter than the camera frame period {period * 1000:.1f} ms: "
+                f"the USB link cannot keep up and frames will be delayed or dropped. Use a compressed format "
+                f"(MJPG), a lower resolution or a lower camera_fps, or correct data_transport_duration"
+            )
+        if b["window"] < 0.0:
+            self.logger.error(
+                f"No camera frame can be exposed completely while the lens is open: lens open {b['t_open'] * 1000:.1f} ms "
+                f"< dmin {b['dmin'] * 1000:.1f} ms + safety margin {m * 1000:.1f} ms. Lower projector_fps (at most "
+                f"{b['max_projector_fps']:.1f} fps for a guaranteed frame at this camera speed), shorten the exposure "
+                f"or raise camera_fps"
+            )
+        elif b["guaranteed"] < 1:
+            share = max(0.0, min(1.0, b["window"] / period))
+            self.logger.warning(
+                f"A frame is not guaranteed for every film frame: window L = {b['window'] * 1000:.1f} ms is shorter than "
+                f"one camera period ({period * 1000:.1f} ms); only about {share * 100:.0f} % of the film frames get a "
+                f"frame exposed while the film is at rest. Lower projector_fps to at most "
+                f"{b['max_projector_fps']:.1f} fps, raise camera_fps or shorten the exposure"
+            )
 
     def initialize_logging(self) -> None:
         """
@@ -347,18 +595,23 @@ cdef class DigitizeVideo:
         return e
 
     def initialize_bracketing(self) -> None:
-        """Prepare exposure triplets (or single) depending on platform/flags."""
-        self.exposures = []
+        """Prepare exposure triplets (or single) from the configured exposure E: E, E/2, 2E."""
+        e = self.exposure_s
+        values = [(e, "a"), (e / 2.0, "b"), (e * 2.0, "c")] if self.bracketing else [(e, "a")]
         if platform.system() == "Linux" or platform.system() == "Darwin":
-            if self.bracketing:
-                self.exposures = [(1.0 / (1 << 7), "a"), (1.0 / (1 << 8), "b"), (1.0 / (1 << 6), "c")]
-            else:
-                self.exposures = [(1.0 / (1 << 7), "a")]
+            self.exposures = values
         else:
-            if self.bracketing:
-                self.exposures = [(-7, "a"), (-8, "b"), (-6, "c")]
-            else:
-                self.exposures = [(-7, "a")]
+            # Windows: the exposure property is log2(seconds) in whole steps (1/125 s -> -7 = 1/128 s)
+            self.exposures = [(int(round(math.log2(v))), suffix) for v, suffix in values]
+
+    @staticmethod
+    def _fourcc_to_str(value) -> str:
+        """Decode the number returned by cap.get(CAP_PROP_FOURCC) into its four characters."""
+        try:
+            code = int(value)
+            return "".join(chr((code >> (8 * i)) & 0xFF) for i in range(4)).strip("\x00")
+        except Exception:
+            return ""
 
     def initialize_camera(self) -> None:
         """Open the camera and configure resolution / properties."""
@@ -376,8 +629,10 @@ cdef class DigitizeVideo:
             self.logger.error(f"DigitizeVideo.initialize_camera: could not find a camera: {e}")
 
         time.sleep(1)
-        if platform.system() == "Linux":
-            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        # pixel format from "fourcc" in the config file; "" leaves the camera's format untouched
+        if self.fourcc:
+            if not self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc)):
+                self.logger.warning(f"Camera backend refused to set FOURCC {self.fourcc!r}")
         # set preferred resolution
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
@@ -386,6 +641,13 @@ cdef class DigitizeVideo:
 
         # warm up
         _, _ = self.cap.read()
+        if self.fourcc:
+            actual = self._fourcc_to_str(self.cap.get(cv2.CAP_PROP_FOURCC))
+            if actual != self.fourcc:
+                self.logger.warning(
+                    f"FOURCC {self.fourcc!r} requested, the camera reports {actual!r}: the camera or driver "
+                    f"does not deliver this format, check data_transport_duration for the real format"
+                )
         self.img_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) + 0.5)
         self.img_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) + 0.5)
 
@@ -402,10 +664,7 @@ cdef class DigitizeVideo:
             time.sleep(0.5)
             self.cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)     # manual
 
-        if platform.system() == "Windows":
-            self.cap.set(cv2.CAP_PROP_EXPOSURE, -7)
-        else:
-            self.cap.set(cv2.CAP_PROP_EXPOSURE, 1.0 / (1 << 7))
+        self.cap.set(cv2.CAP_PROP_EXPOSURE, self.exposures[0][0])
 
         self.cap.set(cv2.CAP_PROP_GAIN, 0)
         self.cap.set(cv2.CAP_PROP_AUTO_WB, 0)
@@ -449,26 +708,10 @@ cdef class DigitizeVideo:
             self.logger.error("Grabber: camera delivers no frames (check camera / settings)")
         else:
             self.logger.info(
-                f"Grabber running; d_min {self.capture_min_delay * 1000:.0f} ms, "
+                f"Grabber running; d_min {self.capture_min_delay * 1000:.1f} ms, "
                 f"window after d_min {self.capture_window * 1000:.0f} ms, "
                 f"timeout {self.capture_timeout * 1000:.0f} ms, ring of {self._frame_ring.maxlen} frames"
             )
-            self.logger.info(
-                f"Rest window model: exposure E {self.max_exposure * 1000:.1f} ms, sensor read-out R "
-                + ("= one camera period (not configured)" if self._readout_is_default
-                   else f"{self.capture_readout * 1000:.1f} ms")
-                + f", lens open {self.open_fraction * 100:.0f} % of the cycle"
-            )
-            if self._readout_is_default:
-                self.logger.warning(
-                    "capture_readout_ms not set: assuming the cautious worst case (read-out = one camera "
-                    "period). Measure it with d_min_from_images.py and pass capture_readout_ms"
-                )
-            if self._min_delay_is_default:
-                self.logger.warning(
-                    f"d_min = {self.capture_min_delay * 1000:.0f} ms is the uncalibrated default - "
-                    f"determine the real value with d_min_from_images.py and pass capture_min_delay_ms"
-                )
 
     def _grab_loop(self) -> None:
         """Grabber thread: read the camera continuously and keep the newest frames with their arrival time."""
@@ -838,18 +1081,21 @@ cdef class DigitizeVideo:
                 self.buffers_in_use[buffer_index] = False
 
 
+    def _warn_every(self, str key, long frame_count, str message, long every=100):
+        """Log a warning at most once per `every` film frames for each key."""
+        last = self._warn_at.get(key)
+        if last is None or (frame_count - last) >= every:
+            self._warn_at[key] = frame_count
+            self.logger.warning(message)
+
     def _check_budget(self, double trigger_ts, long frame_count) -> None:
         """
-        Estimate the time window in which a camera frame may ARRIVE so that its whole exposure fell
-        into the time the lens was open, and warn if a frame is not guaranteed to land in it.
+        Re-evaluate the rest-window model with the MEASURED projector cycle (median of the last trigger
+        intervals) and camera frame period (median arrival interval) and warn if they do not match the
+        command line values or if a frame is no longer guaranteed.
 
-        The exposure of a frame (E, plus R because the rows of a rolling shutter sensor are exposed one
-        after the other) must lie within the open time T_open = open_fraction * cycle. Transfer,
-        decoding and copying may happen later, also while the shutter is closed again. Frames arrive
-        between d_min and d_min + W, where W = T_open - E - R. The free-running camera delivers one
-        frame per period p, so a frame is only guaranteed if W >= p (+ 3 ms jitter).
-        The cycle is the median of the last trigger intervals, p the median camera frame interval.
-        The result W is stored in self._usable_window for the LATE decision in take_picture().
+        The result L = T_open - E - R - safety_margin is stored in self._arrival_window; take_picture()
+        uses it for the LATE decision (latest arrival = d_min + min(capture_window, L)).
         """
         hist = self._trig_hist
         hist.append(trigger_ts)
@@ -867,37 +1113,35 @@ cdef class DigitizeVideo:
         periods = sorted([arr[i + 1] - arr[i] for i in range(len(arr) - 1)])
         period = periods[(len(arr) - 1) // 2]
 
-        readout = period if self.capture_readout < 0 else self.capture_readout
-        t_open = self.open_fraction * cycle
-        usable = t_open - self.max_exposure - readout
-        self._usable_window = usable
+        b = compute_budget(cycle, period, self.max_exposure, self.readout_time,
+                           self.safety_margin, self.shutter_degrees)
+        self._arrival_window = b["window"]
 
-        # The uncalibrated default d_min is only safe while the open phase leaves ample room: d_min may
-        # exceed the true value by at most W - p without letting late frames through.
-        if self._min_delay_is_default and not self._default_dmin_warned and usable - period < 0.040:
-            self._default_dmin_warned = True
-            self.logger.warning(
-                f"[Capture] uncalibrated d_min ({self.capture_min_delay * 1000:.0f} ms) at a cycle of "
-                f"{cycle * 1000:.0f} ms: only {max(usable - period, 0.0) * 1000:.0f} ms of slack in the open phase, "
-                f"so a d_min that is too large can let frames through that were partly covered by the closing "
-                f"shutter, a too small one frames that were still covered. Calibrate d_min "
-                f"(d_min_from_images.py) before digitizing at this speed"
+        nominal_cycle = 1.0 / self.projector_fps
+        nominal_period = 1.0 / self.camera_fps
+        if abs(cycle / nominal_cycle - 1.0) > 0.10:
+            self._warn_every(
+                "cycle", frame_count,
+                f"[Capture] measured projector cycle {cycle * 1000:.0f} ms ({1.0 / cycle:.1f} fps) differs by more than "
+                f"10 % from projector_fps {self.projector_fps:g} ({nominal_cycle * 1000:.0f} ms): check projector_fps"
             )
-
-        if usable < period + 0.003 and (frame_count - self._budget_warned_at) >= 100:
-            self._budget_warned_at = frame_count
-            share = max(0.0, min(1.0, usable / period))
-            self.logger.warning(
-                f"[Capture] rest window short: cycle {cycle * 1000:.0f} ms, lens open about "
-                f"{t_open * 1000:.0f} ms - exposure {self.max_exposure * 1000:.1f} ms - read-out "
-                f"{readout * 1000:.0f} ms leaves {max(usable, 0.0) * 1000:.0f} ms for a camera frame to "
-                f"arrive in, but one camera period ({period * 1000:.0f} ms + 3 ms) is needed to guarantee one: "
-                + (f"only about {share * 100:.0f} % of the triggers can get a frame exposed while the film is at rest "
-                   if share < 1.0 else
-                   "the 3 ms margin for timestamp jitter is missing, so a few triggers may miss the rest window ")
-                + f"(slow the projector down, shorten the exposure, use a faster camera"
-                + (", or measure the real read-out time: capture_readout_ms" if self._readout_is_default else "")
-                + ")"
+        if abs(period / nominal_period - 1.0) > 0.10:
+            self._warn_every(
+                "period", frame_count,
+                f"[Capture] measured camera frame period {period * 1000:.1f} ms ({1.0 / period:.1f} fps) differs by more "
+                f"than 10 % from camera_fps {self.camera_fps} ({nominal_period * 1000:.1f} ms): the camera does not "
+                f"deliver the requested rate (USB bandwidth, automatic exposure, driver)"
+            )
+        if b["guaranteed"] < 1:
+            share = max(0.0, min(1.0, b["window"] / period))
+            self._warn_every(
+                "window", frame_count,
+                f"[Capture] rest window short: cycle {cycle * 1000:.0f} ms, lens open {b['t_open'] * 1000:.0f} ms - "
+                f"exposure {self.max_exposure * 1000:.1f} ms - read-out {self.readout_time * 1000:.1f} ms - safety margin "
+                f"{self.safety_margin * 1000:.1f} ms leaves {max(b['window'], 0.0) * 1000:.0f} ms, but one camera period "
+                f"({period * 1000:.0f} ms) is needed to guarantee a frame: only about {share * 100:.0f} % of the "
+                f"triggers can get a frame exposed while the film is at rest (slow the projector down to at most "
+                f"{b['max_projector_fps']:.1f} fps, shorten the exposure, use a faster camera)"
             )
 
     def take_picture(self, int picture_count, double trigger_ts) -> None:
@@ -907,9 +1151,9 @@ cdef class DigitizeVideo:
         Bracket 0: the first camera frame that arrived at or after trigger + d_min (trigger_ts is the
         poller's perf_counter() stamp, d_min = capture_min_delay). A frame that arrives sooner was
         exposed while the shutter still covered the lens and is never taken. If the chosen frame
-        arrived no later than d_min + min(capture_window, T_open - E - R) the capture is fine (the
-        second term, from _check_budget(), is the time left in the open phase after exposure and
-        read-out; a frame arriving later was partly exposed while the shutter was closing).
+        arrived no later than d_min + min(capture_window, L) the capture is fine (L = T_open - E - R -
+        safety_margin, kept up to date by _check_budget(); a frame arriving later was partly exposed
+        while the shutter was closing). d_min itself is calculated, see the model at the top of the file.
         Otherwise the best available frame is used and flagged SUSPECT:
           - LATE   : first frame after d_min, but it arrived after that limit
           - STALE  : no frame after d_min within capture_timeout; newest frame from before it
@@ -935,9 +1179,9 @@ cdef class DigitizeVideo:
         n_brackets = len(exposures)
 
         self._check_budget(trigger_ts, frame_count)
-        # latest acceptable arrival after the trigger: capped by the stall window and, once the live
-        # cycle is known, by what is left of the open phase after exposure and read-out
-        usable = self._usable_window
+        # latest acceptable arrival after the trigger: capped by the stall window and by the arrival
+        # window L of the timing model (nominal values at start, measured cycle once it is known)
+        usable = self._arrival_window
         late_limit = min_delay + (self.capture_window if usable < 0
                                   else min(self.capture_window, max(usable, 0.0)))
 

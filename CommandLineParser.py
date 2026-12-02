@@ -58,7 +58,7 @@ class CommandLineParser:
         )
         # Add arguments for chunk size
         self.parser.add_argument(
-            '-c', '--chunk-size',
+            '-s', '--chunk-size',
             dest="chunk_size",
             type=int,
             nargs='?',
@@ -67,21 +67,20 @@ class CommandLineParser:
         )
         # Add arguments for camera to set to frames per second
         self.parser.add_argument(
-            '-f', '--camera-fps',
+            '-c', '--camera-fps',
             dest="camera_fps",
             type=int,
             nargs='?',
             default=30,
             help='Frames per second of the camera - default is 30.'
         )
-        # Add arguments for min delay after capture trigger
         self.parser.add_argument(
-            '-t', '--capture-min-delay-ms',
-            dest="capture_min_delay_ms",
+            '-p', '--projector-fps',
+            dest="projector_fps",
             type=int,
             nargs='?',
-            default=30,
-            help='Minimum delay after capture trigger - default is 65.'
+            default=18,
+            help='Frames per second of the projector - default is 18.'
         )
         # Add arguments for direct show settings menu
         self.parser.add_argument(
