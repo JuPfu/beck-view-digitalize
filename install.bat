@@ -1,23 +1,54 @@
 @echo off
 setlocal EnableDelayedExpansion
 
+REM -----------------------------------------------------------
+REM Activate project virtual environment
+REM -----------------------------------------------------------
+
+set "VENV_PYTHON=%CD%\venv\Scripts\python.exe"
+
+if not exist "%VENV_PYTHON%" (
+    echo ERROR: Project virtual environment not found!
+    echo Expected: %VENV_PYTHON%
+    goto :error
+)
+
+echo Using project virtual environment:
+echo %VENV_PYTHON%
+
+"%VENV_PYTHON%" --version
+
 echo ---------------------------------------
 echo Cleaning old builds ...
 echo ---------------------------------------
-rmdir /S /Q build 2>nul
-rmdir /S /Q dist 2>nul
+
+if exist dist (
+    rmdir /s /q dist
+)
+
+if exist build (
+    rmdir /s /q build
+)
+
+if exist dist (
+    echo ERROR: Could not remove dist directory.
+    echo Please close any running application instances.
+    pause
+    exit /b 1
+)
+
 del /Q *.c *.pyd 2>nul
 
 echo ---------------------------------------
 echo Upgrading build dependencies ...
 echo ---------------------------------------
-python -m pip install --upgrade pip setuptools wheel cython
+"%VENV_PYTHON%" -m pip install --upgrade pip setuptools wheel cython
 
 echo ---------------------------------------
 echo Running Cython build (static linking) ...
 echo ---------------------------------------
-python setup.py clean --all
-python setup.py build_ext --inplace
+"%VENV_PYTHON%" setup.py clean --all
+"%VENV_PYTHON%" setup.py build_ext --inplace
 
 echo ---------------------------------------
 echo Searching for generated .pyd files ...
