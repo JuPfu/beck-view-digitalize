@@ -86,6 +86,9 @@ elif sys.platform.startswith("linux"):
 # ============================================================
 elif sys.platform.startswith("win"):
 
+    windows_compile_args = ["/O2", "/MD"]
+    windows_link_args = []
+
     triplet_dynamic = "x64-windows"
     triplet_static = "x64-windows-static"
 
