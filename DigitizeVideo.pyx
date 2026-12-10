@@ -927,7 +927,7 @@ cdef class DigitizeVideo:
             except ValueError:
                 ctx = multiprocessing.get_context("fork")
 
-        self.process_count = max(2, multiprocessing.cpu_count() - 1)
+        self.process_count = max(2, multiprocessing.cpu_count() - 2)
         self.pool = ctx.Pool(self.process_count)
 
         frames_per_buffer = int(self.chunk_size * self.frame_multiplier)

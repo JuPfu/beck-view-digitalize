@@ -143,7 +143,7 @@ def write_images(bytes shm_name,
                  int height,
                  bytes output_path,
                  int compression_level=1,
-                 int compress_strategy=1,
+                 int compress_strategy=2,
                  bint disable_filters=True,
                  int desc_cols=4):
     """
@@ -152,7 +152,7 @@ def write_images(bytes shm_name,
     - shm_name, desc_name, output_path: bytes (shared memory names / directory)
     - frames_total, width, height: ints
     - compression_level: libpng 0..9 (lower = faster)
-    - compress_strategy: zlib strategy (e.g. Z_HUFFMAN_ONLY); default is 1 (sane default)
+    - compress_strategy: zlib strategy (e.g. Z_HUFFMAN_ONLY 2); default is 1 (sane default)
     - disable_filters: if True sets PNG_FILTER_NONE (fastest)
     - desc_cols: number of uint32 columns of the descriptor array (3 = no suspect flag,
       4 = column 3 holds the suspect flag). Must match the layout created by DigitizeVideo.
