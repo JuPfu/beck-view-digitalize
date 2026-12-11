@@ -88,6 +88,7 @@ LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 # Suspect captures are written as frameNNNNNx_SUSPECT.png.
 DESCRIPTOR_COLUMNS = 4
 
+busy_warnings = 0;
 # ---------------------------------------------------------------------------------------------
 # Rest-window timing model (calculation: dmin.ods)
 #
@@ -1050,6 +1051,7 @@ cdef class DigitizeVideo:
                         break
             if next_buf is None:
                 self._cleanup_finished_processes()
+                busy_warnings +=1;
                 self.logger.warning("All shared buffers busy; waiting...")
                 time.sleep(0.01)
 
@@ -1348,6 +1350,7 @@ cdef class DigitizeVideo:
         self.logger.info(f"CSV file to be opened: {fname}")
         self.write_timing_csv(fname)
 
+        self.logger.info(f"BUSY WARNING = {busy_warnings}")
         # final cleanup
         self.cleanup()
 
