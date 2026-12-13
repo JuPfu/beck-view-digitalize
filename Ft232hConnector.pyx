@@ -27,7 +27,9 @@ Trigger time stamp
   last read that still showed OK1 low and the read that showed it high: the true edge lies in
   between, so gap_ms is the upper bound of the uncertainty.
 - _RasterClock follows the regular projector raster from below and replaces the detection time
-  stamp by an estimate of the true edge (see its docstring). Switch: environment variable
+  stamp by an estimate of the true edge (see its docstring). The estimate is never earlier than
+  detection time - gap_ms - 2 ms, because the edge happened between the last low read and the read
+  that saw it high. Switch: environment variable
   BECK_RASTER_CORRECTION=0 (off) / 1 (on, default) or set_raster_correction(False) before start.
 """
 
@@ -109,13 +111,14 @@ class _RasterClock:
     fit the period (speed change, hiccup), the raw time stamp is used and the raster restarts.
     """
 
-    def __init__(self, max_corr, leak, history=24, warmup=8, recent=4, recent_limit=0.005):
+    def __init__(self, max_corr, leak, history=24, warmup=8, recent=4, recent_limit=0.005, gap_margin=0.002):
         self.max_corr = max_corr          # largest correction (= OK pulse width)
         self.leak = leak                  # creep towards the detections per period
         self.history = history            # detections used for the period
         self.warmup = warmup              # detections needed before correcting
         self.recent = recent              # sanity check: the last `recent` corrections ...
         self.recent_limit = recent_limit  # ... must not all be larger than this
+        self.gap_margin = gap_margin      # reading uncertainty added to the measured gap
         self.resets = 0
         self.reset()
 
@@ -147,8 +150,13 @@ class _RasterClock:
         self._hist.append((0, ts))
         return ts
 
-    def update(self, ts):
-        """Returns the estimated true time of the edge detected at time stamp ts."""
+    def update(self, ts, gap=None):
+        """
+        Returns the estimated true time of the edge detected at time stamp ts.
+        gap: time between the last read that still showed OK1 low and the read that showed it high.
+        The edge happened inside that interval, so the estimate is never earlier than
+        ts - gap - gap_margin, however the raster looks (projector hiccup, speed change).
+        """
         if self._last_ts is None:
             # first trigger: the interval before it is the wait for the projector, no information
             self._last_ts = ts
@@ -169,6 +177,8 @@ class _RasterClock:
                 return self._restart(ts)         # speed change or hiccup: raster is not valid
             est = min(ts, self._est + n * (period + self.leak))
             est = max(est, ts - self.max_corr)
+        if gap is not None:
+            est = max(est, ts - gap - self.gap_margin)
         self._k += n
         self._hist.append((self._k, ts))
         if len(self._hist) > self.history:
@@ -402,7 +412,7 @@ cdef class Ft232hConnector:
                 count += 1
 
                 # time stamp of the trigger: detection time, or the estimated true time of the edge
-                trigger_ts = clock.update(stop_cycle) if clock is not None else stop_cycle
+                trigger_ts = clock.update(stop_cycle, gap) if clock is not None else stop_cycle
                 _diag_gap.append(gap * 1000.0)
                 _diag_corr.append((stop_cycle - trigger_ts) * 1000.0)
                 if gap > OK_PULSE_S:
