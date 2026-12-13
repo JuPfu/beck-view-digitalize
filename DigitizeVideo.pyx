@@ -76,7 +76,7 @@ from TypeDefinitions import ImgDescType, SubjectDescType
 from WriteImages import write_images
 
 from Ft232hConnector cimport Ft232hConnector
-from Ft232hConnector import get_timing, get_timing_view
+from Ft232hConnector import get_timing, get_timing_view, get_trigger_diag
 
 from TimingResult cimport TimingResult as CTimingResult
 
@@ -1372,7 +1372,7 @@ cdef class DigitizeVideo:
 
         with open(filename, "w") as f:
             f.write("frame,capture opencv,work,cycle (work + latency),latency,wait_time,total_work,"
-                    "frame_delay_ms,suspect,capture_work_ms\n")
+                    "frame_delay_ms,suspect,capture_work_ms,gap_ms,trigger_corr_ms\n")
 
             for i in range(rows):
                 info = self.capture_info.get(int(buf[i, count]))
@@ -1380,14 +1380,17 @@ cdef class DigitizeVideo:
                     delay_ms = "" if info[0] != info[0] else f"{info[0]:.3f}"   # nan -> empty
                     suspect = info[1]
                     work_ms = "" if (info[2] is None or info[2] != info[2]) else f"{info[2]:.3f}"
+                    gap_ms, corr_ms = get_trigger_diag(int(buf[i, count]))   # nan if unknown
                 else:
                     delay_ms = ""      # no capture for this row (e.g. trigger not processed)
                     suspect = ""
                     work_ms = ""
+                    gap_ms = ""
+                    corr_ms = ""
                 f.write(
                     f"{buf[i, count]},{buf[i, capture]},{buf[i, work]},{buf[i, cycle]},"
                     f"{buf[i, latency]},{buf[i, wait_time]},{buf[i, total_work]},"
-                    f"{delay_ms},{suspect},{work_ms}\n"
+                    f"{delay_ms},{suspect},{work_ms},{gap_ms:.3f},{corr_ms:.3f}\n"
                 )
 
     def wait_for_completion(self, timeout: float = None) -> bool:
