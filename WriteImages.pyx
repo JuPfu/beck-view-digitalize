@@ -164,9 +164,6 @@ def write_images(bytes shm_name,
     - Filenames are written as bytes to avoid encoding problems between processes.
     """
 
-    start_write = time.perf_counter()
-    total_bytes = 0
-
     cdef str shm_str = shm_name.decode()
     cdef str desc_str = desc_name.decode()
     cdef str base = output_path.decode()
@@ -206,7 +203,6 @@ def write_images(bytes shm_name,
 
         for i in range(frames_total):
             img_bytes = int(desc[i, 0])
-            total_bytes += img_bytes
             if img_bytes == 0:
                 continue
 
@@ -270,7 +266,4 @@ def write_images(bytes shm_name,
         except Exception:
             pass
 
-    end_write = time.perf_counter();
-    mbs = total_bytes / (1.e6 * (end_write - start_write))
-    logger.info(f"End of WriteImages duration {end_write - start_write=} {mbs=}")
     return 0
