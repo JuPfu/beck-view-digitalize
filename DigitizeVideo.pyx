@@ -995,6 +995,8 @@ cdef class DigitizeVideo:
         Called for each optocoupler event. Grabs frames and fills the current shared buffer.
         """
         cdef double[:, :] buf
+        cdef int frame_count
+        cdef float start_cycle
 
         frame_count, start_cycle = event
 
