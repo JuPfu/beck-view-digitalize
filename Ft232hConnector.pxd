@@ -17,6 +17,7 @@ cdef class Ft232hConnector:
     cdef object logger
 
     cdef double LATENCY_THRESHOLD
+    cdef double SKIP_S
     cdef int INITIAL_COUNT
     cdef bint gui
     cdef CTimingResult timing_view

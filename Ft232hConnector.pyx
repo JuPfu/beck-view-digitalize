@@ -16,16 +16,19 @@ Changes against the previous version
   the calling thread.
 - Errors inside the poller (e.g. USB errors) are logged and still end in on_completed(),
   so the frames captured so far are written to disk instead of being lost.
-- End of film must be seen on several consecutive reads (debounce against glitches on D7).
-- Waiting for OK1 to drop has a timeout and cannot hang forever.
+- End of film: the first read with D7 high ends the film. There is NO debounce, a glitch on
+  D7 ends the film (a check over several consecutive reads is not implemented).
+- Waiting for OK1 to drop ends as soon as stop() is requested; there is no other timeout.
 - One log handler only (no duplicated lines with --gui).
 - The unused SIGINT handler/global 'sigsub' is gone; DigitizeVideo owns signal handling.
+- The "High latency" threshold is derived from ~/.beck-view-digitize.json (see DigitizeConfig.py):
+      latency_threshold = max(0, ok_pulse_width - poll_skip) + latency_tolerance
+  ok_pulse_width must match FRAME_ADVANCE_DURATION_US of beck-view-connector.
 """
 
 import cython
 from cython.view cimport array
 
-import signal
 import logging
 import sys
 import time
@@ -40,20 +43,18 @@ from reactivex import Subject
 from TimingResult cimport TimingResult as CTimingResult
 from TimingResult import TimingResult as PyTimingResult
 
+from DigitizeConfig import (
+    DEFAULT_LATENCY_TOLERANCE_S,
+    DEFAULT_OK_PULSE_WIDTH_S,
+    DEFAULT_POLL_SKIP_S,
+    load_digitize_config,
+)
+
 cdef object timing = None  # python singleton (holds PyTimingResult instance)
 # C-level module global (must match .pxd)
 cdef CTimingResult timing_view  # initially NULL
 
 _LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-
-cdef object sigsub = None
-
-def sigint_handler(signum, frame):
-    print("SIGINT captured, graceful exit.")
-    sigsub.on_completed()
-    sys.exit(0)
-
-signal.signal(signal.SIGINT, sigint_handler)
 
 cdef class Ft232hConnector:
     """
@@ -76,20 +77,39 @@ cdef class Ft232hConnector:
     # 250-m-Cassette about 60.000 frames (±50 frames due to exposure and cut tolerance at start and end)
 
 
-    def __init__(self, object signal_subject, int max_count, bint gui):
+    def __init__(self, object signal_subject, int max_count, bint gui, object config=None):
         """
         - signal_subject: reactivex Subject for on_next/on_completed
         - max_count: maximum expected frames
         - gui: log to stdout
+        - config: dict as returned by DigitizeConfig.load_digitize_config(); if None, the
+          file ~/.beck-view-digitize.json is read here (keys ok_pulse, poll_skip, latency_tol)
         """
-        self.LATENCY_THRESHOLD = 0.011
         self.INITIAL_COUNT = -1
         self.gui = gui
 
         self._initialize_logging()
 
+        # latency threshold from the configuration:
+        #   expected wait for OK1 to drop = ok_pulse_width - poll_skip
+        #   threshold                      = expected wait + latency_tolerance
+        if config is None:
+            config = load_digitize_config(logger=self.logger)
+        ok_pulse = float(config.get("ok_pulse", DEFAULT_OK_PULSE_WIDTH_S))
+        self.SKIP_S = float(config.get("poll_skip", DEFAULT_POLL_SKIP_S))
+        latency_tol = float(config.get("latency_tol", DEFAULT_LATENCY_TOLERANCE_S))
+        self.LATENCY_THRESHOLD = max(0.0, ok_pulse - self.SKIP_S) + latency_tol
+        if self.SKIP_S >= ok_pulse:
+            self.logger.warning(
+                f"[Ft232hConnector] poll_skip {self.SKIP_S * 1000:.1f} ms is not shorter than ok_pulse_width "
+                f"{ok_pulse * 1000:.1f} ms: OK1 will already be low when the poller starts waiting for it"
+            )
+        self.logger.info(
+            f"[Ft232hConnector] OK1 pulse {ok_pulse * 1000:.1f} ms, poll skip {self.SKIP_S * 1000:.1f} ms, "
+            f"tolerance {latency_tol * 1000:.1f} ms -> high-latency threshold {self.LATENCY_THRESHOLD * 1000:.1f} ms"
+        )
+
         self.signal_subject = signal_subject
-        sigsub = signal_subject
         self.max_count = max_count + 100
         self._timing_lock = threading.Lock()
 
@@ -172,10 +192,19 @@ cdef class Ft232hConnector:
         self._thread.start()
         self.logger.info("[Ft232hConnector] Ready to receive signals from projector")
 
-    def stop(self, object timeout=None) -> None:
-        """Stop polling thread safely."""
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout)
+    def stop(self, object timeout=2.0) -> None:
+        """
+        Stop the polling thread: set the stop event (checked by _poll_loop) and wait up to
+        `timeout` seconds for the thread to end. Never joins the calling thread itself (stop()
+        can be called from the poller thread's own callbacks). A poller that is stopped this way
+        exits silently, without on_completed(): the caller owns the shutdown.
+        """
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+            if thread.is_alive():
+                self.logger.warning(f"[Ft232hConnector] poller thread still running after {timeout} s")
         self.running = False
         self.logger.info("[Ft232hConnector] Stopped receiving signals from projector")
 
@@ -209,11 +238,14 @@ cdef class Ft232hConnector:
         wait_time = start_cycle
         wait_time_start = start_cycle
 
-        SKIP_S = 0.002 # OK signal duration is 10ms - 0.002ms wakes up early enough
+        # The OK1 pulse is ok_pulse_width long (FRAME_ADVANCE_DURATION_US of beck-view-connector).
+        # Sleeping poll_skip first wakes up early enough and releases the GIL instead of polling.
+        SKIP_S = self.SKIP_S
 
         pins = self._gpio.read(1, True)
 
-        while (pins & _eof) != _eof and count < self.max_count:
+        # No debounce on D7: the first read with D7 high ends the film.
+        while (pins & _eof) != _eof and count < self.max_count and not stop_event.is_set():
             # rising edge detection for OK1
             if (pins & _ok) == _ok:
                 stop_cycle = time.perf_counter()
@@ -269,6 +301,11 @@ cdef class Ft232hConnector:
 
             pins = self._gpio.read(1, True)
             time.sleep(0)
+
+        # stopped from outside: exit silently, the party that requested the stop owns the shutdown
+        if stop_event.is_set():
+            self.logger.info("[Ft232hConnector] Poller stopped on request")
+            return
 
         # --- END OF FILM ---
         if (pins & _eof) == _eof:

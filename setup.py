@@ -188,7 +188,7 @@ extensions = [
 setup(
     name="beck-view-digitize",
     version="1.2",
-    description="cython digitize 16mm films",
+    description="digitize 8mm or 16mm films",
     url="https://github.com/JuPfu/beck-view-digitalize",
     author="juergen pfundt",
     license="MIT",
