@@ -258,13 +258,16 @@ cdef class Ft232hConnector:
                 # trigger frame capture
                 subj.on_next((count, start_cycle))
 
-                work_time = time.perf_counter() - start_cycle
+                # busy-wait for OK1 to drop
+                latency_start = time.perf_counter()
+
+                # register working time spent in DigitizeVideo
+                work_time = latency_start - start_cycle
 
                 # duration of OK signal if fixed - instead of polling first sleep a while which also releases the GIL
                 time.sleep(max(0.0, SKIP_S - work_time))
 
                 # busy-wait for OK1 to drop
-                latency_start = time.perf_counter()
                 pins = self._gpio.read(1, True)
                 while ((pins & _ok) == _ok):
                     time.sleep(0)
