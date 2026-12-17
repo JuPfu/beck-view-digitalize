@@ -862,7 +862,7 @@ cdef class DigitizeVideo:
         """
         cdef double[:, :] buf
         cdef int frame_count
-        cdef float start_cycle
+        cdef double start_cycle
 
         frame_count, start_cycle = event
 
