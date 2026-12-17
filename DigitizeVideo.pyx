@@ -121,7 +121,7 @@ DESCRIPTOR_COLUMNS = 4
 #   poll_skip                    sleep of the poller after a trigger before it waits for OK1 to
 #                                drop, default 2 ms; used by Ft232hConnector
 #   latency_tolerance            reserve before "High latency" is reported, default 3 ms;
-#                                threshold = max(0, ok_pulse_width - poll_skip) + latency_tolerance
+#                                threshold = ok_pulse_width + latency_tolerance
 # The parser, defaults and compute_budget() live in DigitizeConfig.py (shared with Ft232hConnector).
 # ---------------------------------------------------------------------------------------------
 from DigitizeConfig import (
@@ -486,9 +486,7 @@ cdef class DigitizeVideo:
     def initialize_camera(self) -> None:
         """Open the camera and configure resolution / properties."""
         api: cython.int = cv2.CAP_ANY
-        if platform.system() == "Windows":
-            api = cv2.CAP_DSHOW if self.settings else cv2.CAP_MSMF
-        elif platform.system() == "Linux":
+        if platform.system() == "Linux":
             api = cv2.CAP_V4L2
         elif platform.system() == "Darwin":
             api = cv2.CAP_AVFOUNDATION
@@ -695,9 +693,7 @@ cdef class DigitizeVideo:
                 if value != -1:
                     if prop == cv2.CAP_PROP_FOURCC:
                         fourcc = int(value)
-                        fourcc_str = "".join([
-                            chr((fourcc >> (8 * i)) & 0xFF) for i in range(4)
-                        ])
+                        fourcc_str = "".join([chr((fourcc >> (8 * i)) & 0xFF) for i in range(4)])
                         self.logger.info(f"{name:20s}: {fourcc_str} (0x{fourcc:08X})")
                     else:
                         self.logger.info(f"{name:20s}: {value}")
