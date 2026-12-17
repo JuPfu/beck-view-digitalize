@@ -22,7 +22,7 @@ Changes against the previous version
 - One log handler only (no duplicated lines with --gui).
 - The unused SIGINT handler/global 'sigsub' is gone; DigitizeVideo owns signal handling.
 - The "High latency" threshold is derived from ~/.beck-view-digitize.json (see DigitizeConfig.py):
-      latency_threshold = max(0, ok_pulse_width - poll_skip) + latency_tolerance
+      latency_threshold = ok_pulse_width + latency_tolerance
   ok_pulse_width must match FRAME_ADVANCE_DURATION_US of beck-view-connector.
 """
 
@@ -242,8 +242,6 @@ cdef class Ft232hConnector:
         - config: dict as returned by DigitizeConfig.load_digitize_config(); if None, the
           file ~/.beck-view-digitize.json is read here (keys ok_pulse, poll_skip, latency_tol)
         """
-        # time to wait for OK1 to drop after the trigger is about OK_PULSE_S - SKIP_S; more means a stall
-        self.LATENCY_THRESHOLD = OK_PULSE_S + 0.004
         self.INITIAL_COUNT = -1
         self.gui = gui
 
@@ -267,6 +265,9 @@ cdef class Ft232hConnector:
             f"[Ft232hConnector] OK1 pulse {ok_pulse * 1000:.1f} ms, poll skip {self.SKIP_S * 1000:.1f} ms, "
             f"tolerance {latency_tol * 1000:.1f} ms -> high-latency threshold {self.LATENCY_THRESHOLD * 1000:.1f} ms"
         )
+
+        # time to wait for OK1 to drop after the trigger is about OK_PULSE_S - SKIP_S; more means a stall
+        self.LATENCY_THRESHOLD = ok_pulse + 0.004
 
         self.signal_subject = signal_subject
         self.max_count = max_count + 100
@@ -435,11 +436,8 @@ cdef class Ft232hConnector:
                 # trigger frame capture
                 subj.on_next((count, trigger_ts))
 
-                # busy-wait for OK1 to drop
-                latency_start = time.perf_counter()
-
                 # register working time spent in DigitizeVideo
-                work_time = latency_start - start_cycle
+                work_time = time.perf_counter() - start_cycle
 
                 # duration of OK signal if fixed - instead of polling first sleep a while which also releases the GIL
                 time.sleep(max(0.0, SKIP_S - work_time))
@@ -450,7 +448,7 @@ cdef class Ft232hConnector:
                     time.sleep(0)
                     pins = self._gpio.read(1, True)
                 t_low = time.perf_counter()   # last read showed OK1 low
-                latency = t_low - latency_start
+                latency = t_low - start_cycle
 
                 with self._timing_lock:
                     try:
