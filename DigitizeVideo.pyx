@@ -487,7 +487,8 @@ cdef class DigitizeVideo:
         """Open the camera and configure resolution / properties."""
         api: cython.int = cv2.CAP_ANY
         if platform.system() == "Windows":
-            api = cv2.CAP_DSHOW if self.settings else cv2.CAP_MSMF
+            # api = cv2.CAP_DSHOW if self.settings else cv2.CAP_MSMF
+            api = cv2.CAP_ANY
         elif platform.system() == "Linux":
             api = cv2.CAP_V4L2
         elif platform.system() == "Darwin":
