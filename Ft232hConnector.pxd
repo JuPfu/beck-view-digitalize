@@ -36,6 +36,8 @@ cdef class Ft232hConnector:
     cdef int max_count
     cdef object _timing_lock
 
+    cdef public double ok_pulse
+
 
 # Accessor exported from module
 cpdef CTimingResult get_timing_view()
