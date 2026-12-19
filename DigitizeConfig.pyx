@@ -28,7 +28,7 @@ DEFAULT_POLL_SKIP_S = 0.002
 DEFAULT_LATENCY_TOLERANCE_S = 0.003
 # allowed values of "fourcc"; "" = CAP_PROP_FOURCC is not touched. A FOURCC code has exactly 4
 # characters, so the H.264 code is "H264"; the spellings "H.264" and "H.124" are accepted as aliases.
-FOURCC_ALLOWED = ("MJPG", "MPG4", "H264", "H265", "YUYV", "YUY2", "mp4v", "AVC1", "XVID", "H124", "MSWF", "")
+FOURCC_ALLOWED = ("MJPG", "MPG4", "H264", "H265", "YUYV", "YUY2", "MP4V", "AVC1", "XVID", "H124", "MSWF", "")
 _FOURCC_ALIASES = {"H.264": "H264", "H.124": "H264"}
 
 # width of the shutter blade in degrees (the lens is covered by it during film transport)

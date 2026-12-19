@@ -490,6 +490,8 @@ cdef class DigitizeVideo:
             api = cv2.CAP_V4L2
         elif platform.system() == "Darwin":
             api = cv2.CAP_AVFOUNDATION
+        elif platform.system() == "Windows":
+            api = cv2.CAP_DSHOW
 
         try:
             self.cap = cv2.VideoCapture(self.device_number, api, [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
@@ -521,6 +523,9 @@ cdef class DigitizeVideo:
 
         # various capture tuning
         self.cap.set(cv2.CAP_PROP_FORMAT, -1)
+        self.cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+        self.cap.set(cv2.CAP_PROP_GAIN, 0)
+        self.cap.set(cv2.CAP_PROP_AUTO_WB, 0)
 
         # reset exposure state (works around driver quirks)
         if platform.system() == "Windows":
@@ -534,8 +539,6 @@ cdef class DigitizeVideo:
 
         self.cap.set(cv2.CAP_PROP_EXPOSURE, self.exposures[0][0])
 
-        self.cap.set(cv2.CAP_PROP_GAIN, 0)
-        self.cap.set(cv2.CAP_PROP_AUTO_WB, 0)
         time.sleep(1)
 
         self.compression_level = 1 # relevant for writing PNG-files
