@@ -486,12 +486,12 @@ cdef class DigitizeVideo:
     def initialize_camera(self) -> None:
         """Open the camera and configure resolution / properties."""
         api: cython.int = cv2.CAP_ANY
-        if platform.system() == "Linux":
+        if platform.system() == "Windows":
+            api = cv2.CAP_DSHOW if self.settings else cv2.CAP_MSMF
+        elif platform.system() == "Linux":
             api = cv2.CAP_V4L2
         elif platform.system() == "Darwin":
             api = cv2.CAP_AVFOUNDATION
-        elif platform.system() == "Windows":
-            api = cv2.CAP_DSHOW
 
         try:
             self.cap = cv2.VideoCapture(self.device_number, api, [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
