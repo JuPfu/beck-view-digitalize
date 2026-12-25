@@ -41,7 +41,6 @@ Design notes (Option B):
 """
 
 import cython
-from cython.view cimport array
 
 cimport numpy as np
 import numpy as np
@@ -754,12 +753,13 @@ cdef class DigitizeVideo:
         Call this after Ft232hConnector is created.
         Stores both Python-level and C-level timing references.
         """
+        self.ft232h = conn
         try:
             # prefer Python-level safe accessor
             py_tv = get_timing()
             if py_tv is None:
                 # fallback to requesting from connector instance (safer if connector created now)
-                py_tv = conn.get_timing()
+                py_tv = self.ft232h.timing()
             self.timing_view = <CTimingResult> py_tv  # store C-typed reference
         except Exception as e:
             # keep the attribute None on failure
@@ -799,7 +799,7 @@ cdef class DigitizeVideo:
         self.process_count = max(2, multiprocessing.cpu_count() - 2)
         self.pool = ctx.Pool(self.process_count)
 
-        frames_per_buffer = int(self.chunk_size * self.frame_multiplier)
+        frames_per_buffer = self.chunk_size
 
         # Shared memory allocation
         self.shared_buffers = [shared_memory.SharedMemory(create=True, size=(frames_per_buffer * self.img_bytes)) for _ in range(self.process_count)]
@@ -874,15 +874,11 @@ cdef class DigitizeVideo:
 
         # If we've completed a chunk, schedule writing to disk
         if (self.processed_frames % self.chunk_size) == 0:
-            with self.img_desc_lock:
-                descriptors = list(self.img_desc)
-                self.img_desc = []
-
             with self.buffer_lock:
                 self.buffers_in_use[self.shared_buffers_index] = True
 
             buffer_index = self.shared_buffers_index
-            self.executor.submit(self._post_capture, buffer_index, descriptors)
+            self.executor.submit(self._post_capture, buffer_index)
 
         capture_duration = time.perf_counter() - start_cycle
 
@@ -907,7 +903,7 @@ cdef class DigitizeVideo:
             pass
 
 
-    def _post_capture(self, buffer_index: int, descriptors: List[ImgDescType]) -> None:
+    def _post_capture(self, buffer_index: int) -> None:
         """Run in a threadpool: find a free buffer and schedule worker to write it."""
         self._cleanup_finished_processes()
 

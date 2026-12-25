@@ -22,7 +22,6 @@ cdef class Ft232hConnector:
     cdef bint gui
     cdef CTimingResult timing_view
 
-    cdef object _ftdi
     cdef object _gpio
     cdef object signal_subject
 
@@ -36,7 +35,7 @@ cdef class Ft232hConnector:
     cdef int max_count
     cdef object _timing_lock
 
-    cdef public double ok_pulse
+    cdef double ok_pulse
 
 
 # Accessor exported from module

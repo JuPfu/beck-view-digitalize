@@ -1,6 +1,7 @@
 # TimingResult.pyx
+# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
+
 import numpy as np
-cimport numpy as cnp
 from cython cimport boundscheck, wraparound
 
 @boundscheck(False)
@@ -16,28 +17,20 @@ cdef class TimingResult:
         # create memoryview
         self.buf = arr                        # time spent for the complete previous cycle
 
-    cpdef void append(
-            self,
-            double count,
-            double cycle,
-            double work,
-            double read,
-            double latency,
-            double wait_time,
-            double total_work,
-        ):
+    cdef void append(self, double count, double cycle, double work,
+                     double latency, double wait_time, double total_work) except *:
         cdef int i = self.size
         if i >= self.max_frames:
-            return  # ignore overflow
-
-        self.buf[i, 0] = count
-        self.buf[i, 1] = cycle
-        self.buf[i, 2] = work
-        # self.buf[i, 3] = read # is assigend separately in DigitizeVideo.pyx
-        self.buf[i, 4] = latency
-        self.buf[i, 5] = wait_time
-        self.buf[i, 6] = total_work
-        self.size += 1
+            self._overflow = True      # stop silently dropping
+            return
+        cdef double[:, :] v = self.buf
+        v[i, 0] = count;
+        v[i, 1] = cycle;
+        v[i, 2] = work
+        v[i, 4] = latency;
+        v[i, 5] = wait_time;
+        v[i, 6] = total_work
+        self.size = i + 1
 
     #
     # Provide a Python-accessible property for DigitizeVideo

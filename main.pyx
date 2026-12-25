@@ -1,5 +1,5 @@
 # cython: language_level=3
-# cython.infer_types(True)
+# cython: infer_types(True)
 import sys
 import threading
 from argparse import Namespace

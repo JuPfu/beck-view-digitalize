@@ -1,5 +1,6 @@
 # WriteImages.pyx
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
+# distutils: libraries = png
 
 """
 Zero-copy libpng writer for frame batches in shared memory.
@@ -7,7 +8,7 @@ This implementation:
  - uses libpng to stream PNG rows with png_write_row (no per-frame row array allocation)
  - tells libpng to swap BGR -> RGB using png_set_bgr() (zero-copy)
  - avoids copies when the numpy slice is already C-contiguous; otherwise makes one contiguous copy
- - uses multiprocessing.shared_memory as the image transport (shape: frames, H, W, 3 or 4)
+ - uses multiprocessing.shared_memory as the image transport
 
 Requires a matching WriteImages.pxd that declares the libpng symbols used here.
 
@@ -37,10 +38,10 @@ from multiprocessing import shared_memory
 from WriteImages cimport (
     png_structp, png_infop,
     png_create_write_struct, png_create_info_struct, png_destroy_write_struct,
-    png_init_io, png_set_IHDR, png_set_compression_level, png_set_compression_strategy,
-    png_set_filter, png_write_info, png_write_row, png_write_end,
-    png_set_bgr,
-    PNG_COLOR_TYPE_RGB, PNG_ALL_FILTERS, PNG_FILTER_NONE, PNG_FILTER_TYPE_BASE
+    png_init_io, png_set_IHDR, png_set_compression_level, png_set_compression_strategy, png_set_compression_buffer_size,
+    png_set_filter, png_write_info, png_write_row, png_write_end, png_set_mem_level, png_set_window_bits,
+    png_set_bgr, png_destroy_info_struct, png_data_reset,
+    PNG_COLOR_TYPE_RGB, PNG_FILTER_NONE, PNG_FILTER_TYPE_BASE, PNG_ALL_FILTERS
 )
 
 cdef int Z_HUFFMAN_ONLY = 2  # typical zlib constant
@@ -111,7 +112,7 @@ cdef void _write_png_libpng(const char *c_fname,
         if disable_filters:
             png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
         else:
-            png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE)
+            png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_ALL_FILTERS)
 
         # BGR -> RGB swap (zero-copy)
         png_set_bgr(png_ptr)
@@ -152,7 +153,7 @@ def write_images(bytes shm_name,
     - shm_name, desc_name, output_path: bytes (shared memory names / directory)
     - frames_total, width, height: ints
     - compression_level: libpng 0..9 (lower = faster)
-    - compress_strategy: zlib strategy (e.g. Z_HUFFMAN_ONLY 2); default is 1 (sane default)
+    - compress_strategy: zlib strategy (e.g. Z_HUFFMAN_ONLY 2); default is 2 (sane default)
     - disable_filters: if True sets PNG_FILTER_NONE (fastest)
     - desc_cols: number of uint32 columns of the descriptor array (3 = no suspect flag,
       4 = column 3 holds the suspect flag). Must match the layout created by DigitizeVideo.

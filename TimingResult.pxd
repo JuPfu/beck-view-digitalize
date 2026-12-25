@@ -14,12 +14,11 @@ cdef class TimingResult:
     # wait_time     idle time until next OK1 signal
     # total work    cycle time without wait time
     #
-    cpdef void append(
+    cdef void append(
             self,
             double count,
             double cycle,
             double work,
-            double read,
             double latency,
             double wait_time,
             double total_work,

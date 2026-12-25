@@ -35,8 +35,6 @@ import sys
 import time
 import threading
 
-import usb
-
 from pyftdi.gpio import GpioAsyncController
 
 from reactivex import Subject
@@ -239,6 +237,7 @@ cdef class Ft232hConnector:
         - config: dict as returned by DigitizeConfig.load_digitize_config(); if None, the
           file ~/.beck-view-digitize.json is read here (keys ok_pulse, poll_skip, latency_tol)
         """
+
         self.INITIAL_COUNT = -1
         self.gui = gui
 
@@ -326,20 +325,6 @@ cdef class Ft232hConnector:
             self.logger.setLevel(logging.INFO)
             self.logger.propagate = False
 
-    def _initialize_device(self) -> None:
-        """
-        Initialize the USB device based on Vendor and Product IDs.
-
-        Raises:
-            ValueError: If the USB device is not found.
-        """
-        # Find the USB device with specified Vendor and Product IDs
-        self.dev = usb.core.find(idVendor=0x0403, idProduct=0x6014)
-        if self.dev is None:
-            self.logger.error(f"No USB device with 'vendor Id = 0x0403 and product id = 0x6014' found!")
-            sys.exit(3)
-        self.logger.info(f"USB device found: {self.dev}")
-
     def start(self) -> None:
         """Start the polling thread."""
         if self.running:
@@ -382,7 +367,14 @@ cdef class Ft232hConnector:
 
     def _poll_loop(self) -> None:
         """Poll GPIO and publish events to the Subject."""
-        cdef int pins, last_pins, count
+        cdef int pins, count
+
+        cdef double ok_pulse, SKIP_S, LATENCY_THRESHOLD, start_cycle, wait_time, wait_time_start, work_time
+        cdef bint raster_on
+        cdef CTimingResult tv
+        cdef double[:, :] tbuf
+        cdef object subj, clock, stop_event
+
         _ok = self._OK1_mask
         _eof = self._END_OF_FILM_mask
 
@@ -391,8 +383,8 @@ cdef class Ft232hConnector:
         subj = self.signal_subject
         stop_event = self._stop_event
         LATENCY_THRESHOLD = self.LATENCY_THRESHOLD
-        timing_view = self.timing_view
-        buf = self.timing_view.buf
+        tv = self.timing_view
+        tbuf = tv.buf
 
         count = self.INITIAL_COUNT
         start_cycle = time.perf_counter()
@@ -452,11 +444,10 @@ cdef class Ft232hConnector:
 
                 with self._timing_lock:
                     try:
-                        timing_view.append(
+                        tv.append(
                             count,
                             float(time.perf_counter() - start_cycle), # frame capture + latency
                             float(work_time),                         # frame capture from polling loop
-                            0.0,                                      # capture duration
                             float(latency),                           # latency - additional wait time until _ok signal is low again
                             float(wait_time),                         # wait time
                             float(total)                              # time spent for the complete previous cycle
@@ -470,7 +461,7 @@ cdef class Ft232hConnector:
 
                 if count > 3:
                     # floating average speed based on total cycle time
-                    avg = (buf[count - 3, 6] + buf[count - 2, 6] + buf[count - 1, 6]) / 3.0
+                    avg = (tbuf[count - 3, 6] + tbuf[count - 2, 6] + tbuf[count - 1, 6]) / 3.0
                     if total > (1.5 * avg):
                         self.logger.warning(f"[Ft232hConnector] Missed trigger ? {total=:.3f}s > {(1.5 * avg):.3f}s) at frame {count}")
                     elif total < (0.75 * avg):

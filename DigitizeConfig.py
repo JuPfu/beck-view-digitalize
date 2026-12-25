@@ -56,7 +56,7 @@ def _parse_seconds(value):
 
 
 def _parse_fourcc(value) -> str:
-    """Normalize the "fourcc" setting; raises ValueError for anything but MJPG, H264 or ''."""
+    """Normalize the "fourcc" setting; raises ValueError for anything not in FOURCC_ALLOWED."""
     if not isinstance(value, str):
         raise ValueError(f"must be a string, one of {', '.join(repr(v) for v in FOURCC_ALLOWED)}")
     text = value.strip().upper()
