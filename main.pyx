@@ -88,7 +88,7 @@ def main():
     digitizer.connect(ft232h)
 
     # start recording - wait for signal(s) to take picture(s)
-    ft232h.signal_input()
+    ft232h.start()
 
     # Main wait loop
     try:

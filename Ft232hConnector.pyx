@@ -27,7 +27,6 @@ Changes against the previous version
 """
 
 import cython
-from cython.view cimport array
 
 import os
 import logging
@@ -35,11 +34,7 @@ import sys
 import time
 import threading
 
-import usb
-
 from pyftdi.gpio import GpioAsyncController
-
-from reactivex import Subject
 
 from TimingResult cimport TimingResult as CTimingResult
 from TimingResult import TimingResult as PyTimingResult
@@ -47,7 +42,6 @@ from TimingResult import TimingResult as PyTimingResult
 from DigitizeConfig import (
     DEFAULT_LATENCY_TOLERANCE_S,
     DEFAULT_OK_PULSE_WIDTH_S,
-    DEFAULT_POLL_SKIP_S,
     load_digitize_config,
 )
 
@@ -237,7 +231,7 @@ cdef class Ft232hConnector:
         - max_count: maximum expected frames
         - gui: log to stdout
         - config: dict as returned by DigitizeConfig.load_digitize_config(); if None, the
-          file ~/.beck-view-digitize.json is read here (keys ok_pulse, poll_skip, latency_tol)
+          file ~/.beck-view-digitize.json is read here (keys ok_pulse,latency_tol)
         """
         self.INITIAL_COUNT = -1
         self.gui = gui
@@ -245,25 +239,18 @@ cdef class Ft232hConnector:
         self._initialize_logging()
 
         # latency threshold from the configuration:
-        #   expected wait for OK1 to drop = ok_pulse_width - poll_skip
         #   threshold                      = expected wait + latency_tolerance
         if config is None:
             config = load_digitize_config(logger=self.logger)
         ok_pulse = float(config.get("ok_pulse", DEFAULT_OK_PULSE_WIDTH_S))
         self.ok_pulse = ok_pulse
-        self.SKIP_S = float(config.get("poll_skip", DEFAULT_POLL_SKIP_S))
         latency_tol = float(config.get("latency_tol", DEFAULT_LATENCY_TOLERANCE_S))
 
         # time to wait for OK1 to drop after the trigger is about ok_pulse - work_time; more means a stall
         self.LATENCY_THRESHOLD = ok_pulse + latency_tol
 
-        if self.SKIP_S >= ok_pulse:
-            self.logger.warning(
-                f"[Ft232hConnector] poll_skip {self.SKIP_S * 1000:.1f} ms is not shorter than ok_pulse_width "
-                f"{ok_pulse * 1000:.1f} ms: OK1 will already be low when the poller starts waiting for it"
-            )
         self.logger.info(
-            f"[Ft232hConnector] OK1 pulse {ok_pulse * 1000:.1f} ms, poll skip {self.SKIP_S * 1000:.1f} ms, "
+            f"[Ft232hConnector] OK1 pulse {ok_pulse * 1000:.1f} ms, "
             f"tolerance {latency_tol * 1000:.1f} ms -> high-latency threshold {self.LATENCY_THRESHOLD * 1000:.1f} ms"
         )
 
@@ -326,20 +313,6 @@ cdef class Ft232hConnector:
             self.logger.setLevel(logging.INFO)
             self.logger.propagate = False
 
-    def _initialize_device(self) -> None:
-        """
-        Initialize the USB device based on Vendor and Product IDs.
-
-        Raises:
-            ValueError: If the USB device is not found.
-        """
-        # Find the USB device with specified Vendor and Product IDs
-        self.dev = usb.core.find(idVendor=0x0403, idProduct=0x6014)
-        if self.dev is None:
-            self.logger.error(f"No USB device with 'vendor Id = 0x0403 and product id = 0x6014' found!")
-            sys.exit(3)
-        self.logger.info(f"USB device found: {self.dev}")
-
     def start(self) -> None:
         """Start the polling thread."""
         if self.running:
@@ -377,12 +350,10 @@ cdef class Ft232hConnector:
         except Exception as e:
             self.logger.debug(f"[Ft232hConnector] gpio.close() raised: {e}")
 
-    def signal_input(self):
-        self.start()
 
     def _poll_loop(self) -> None:
         """Poll GPIO and publish events to the Subject."""
-        cdef int pins, last_pins, count
+        cdef int pins, count
         _ok = self._OK1_mask
         _eof = self._END_OF_FILM_mask
 
@@ -398,10 +369,6 @@ cdef class Ft232hConnector:
         start_cycle = time.perf_counter()
         wait_time = start_cycle
         wait_time_start = start_cycle
-
-        # The OK1 pulse is ok_pulse_width long (FRAME_ADVANCE_DURATION_US of beck-view-connector).
-        # Sleeping poll_skip first wakes up early enough and releases the GIL instead of polling.
-        SKIP_S = self.SKIP_S
 
         raster_on = _RASTER_CORRECTION
         clock = _RasterClock(ok_pulse, RASTER_LEAK_S) if raster_on else None
@@ -493,7 +460,10 @@ cdef class Ft232hConnector:
         else:
             self.logger.info(f"[Ft232hConnector] count of frames reached or superseeded maximum count = {self.max_count}!")
 
-        _log_trigger_summary(self.logger, clock, ok_pulse)
+        try:
+            _log_trigger_summary(self.logger, clock, ok_pulse)
+        except Exception:
+            self.logger.exception("[Ft232hConnector] _log_trigger_summary failed")
 
         # Signal the completion of frame processing and EoF detection
         try:
