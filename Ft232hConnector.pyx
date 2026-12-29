@@ -382,7 +382,7 @@ cdef class Ft232hConnector:
         pins = self._gpio.read(1, True)
         t_low = time.perf_counter()   # time of the last read that showed OK1 low
 
-        # No debounce on D7: the first read with D7 high ends the film.
+        # EOF (D7) is debounced on Raspberry Pi Pico and held high for 1 second - this ends the film.
         while (pins & _eof) != _eof and count < self.max_count and not stop_event.is_set():
             # rising edge detection for OK1
             if (pins & _ok) == _ok:
@@ -404,16 +404,30 @@ cdef class Ft232hConnector:
                 # trigger frame capture
                 subj.on_next((count, trigger_ts))
 
+                # stop() may have been requested from inside on_next() --
+                # do not start the (formerly uninterruptible) waits below.
+                if stop_event.is_set():
+                    return
+
                 # register working time spent in DigitizeVideo
                 work_time = time.perf_counter() - start_cycle
 
-                # duration of OK signal if fixed - instead of polling first sleep a while which also releases the GIL
-                time.sleep(max(0.0, ok_pulse - work_time))
+                # Wait out the rest of the OK pulse, interruptibly: Event.wait()
+                # returns True at once when stop() is requested instead of
+                # sleeping the full remainder (which also releases the GIL).
+                if stop_event.wait(max(0.0, ok_pulse - work_time)):
+                    return
 
-                # busy-wait for OK1 to drop
+                # Wait for OK1 to drop, interruptibly: check stop_event on
+                # every pass and yield (release the GIL) between reads
+                # instead of spinning on the USB device.
                 pins = self._gpio.read(1, True)
-                while ((pins & _ok) == _ok):
+                while (pins & _ok) == _ok and not stop_event.is_set():
+                    stop_event.wait(0.001)
                     pins = self._gpio.read(1, True)
+                if stop_event.is_set():
+                    return
+
                 t_low = time.perf_counter()   # last read showed OK1 low
                 latency = t_low - start_cycle
 

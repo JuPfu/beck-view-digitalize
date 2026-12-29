@@ -1187,8 +1187,7 @@ cdef class DigitizeVideo:
                 desc_name = (<str>desc_shm.name).encode('utf-8')
                 frames_total = self._frames_per_buffer
 
-                write_images(shm_name, desc_name, frames_total, self.img_width, self.img_height, self.output_path_b, self.compression_level,
-                             desc_cols=DESCRIPTOR_COLUMNS)
+                write_images(shm_name, desc_name, frames_total, self.img_width, self.img_height, self.output_path_b, self.compression_level, desc_cols=DESCRIPTOR_COLUMNS)
 
                 # clear descriptor buffer
                 desc_arr = self._desc_arrays[current_buf]

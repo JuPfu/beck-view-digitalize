@@ -22,8 +22,6 @@ DEFAULT_READOUT_S = 0.0
 DEFAULT_FOURCC = "MJPG"
 # OK1 pulse of the projector (beck-view-connector: FRAME_ADVANCE_DURATION_US = 14000)
 DEFAULT_OK_PULSE_WIDTH_S = 0.014
-# the poller sleeps this long after a trigger before it starts to wait for OK1 to drop
-DEFAULT_POLL_SKIP_S = 0.002
 # reserve on top of the expected OK1 wait time before "High latency" is reported
 DEFAULT_LATENCY_TOLERANCE_S = 0.003
 # allowed values of "fourcc"; "" = CAP_PROP_FOURCC is not touched. A FOURCC code has exactly 4
@@ -73,10 +71,9 @@ _CONFIG_KEYS = {
     "safety_margin":                 ("margin", DEFAULT_SAFETY_MARGIN_S, 0.0, 1.0, "must be in 0 .. 1 s"),
     "rotating_shutter_angle":        ("shutter_degrees", DEFAULT_SHUTTER_DEGREES, 0.0, 360.0, "must be in 0 .. <360 degrees"),
     "rotating_shutter_readout_time": ("readout", DEFAULT_READOUT_S, 0.0, 1.0, "must be in 0 .. 1 s"),
-    # FT232H poller (Ft232hConnector): the "High latency" threshold is derived from these three values,
-    #   latency_threshold = max(0, ok_pulse_width - poll_skip) + latency_tolerance
+    # FT232H poller (Ft232hConnector): the "High latency" threshold is derived from these values,
+    #   self.LATENCY_THRESHOLD = ok_pulse + latency_tolerance
     "ok_pulse_width":                ("ok_pulse", DEFAULT_OK_PULSE_WIDTH_S, 0.001, 1.0, "must be in 1 ms .. 1 s"),
-    "poll_skip":                     ("poll_skip", DEFAULT_POLL_SKIP_S, 0.0, 0.1, "must be in 0 .. 100 ms"),
     "latency_tolerance":             ("latency_tol", DEFAULT_LATENCY_TOLERANCE_S, 0.0, 1.0, "must be in 0 .. 1 s"),
 }
 
