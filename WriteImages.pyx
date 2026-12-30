@@ -7,7 +7,7 @@ This implementation:
  - uses libpng to stream PNG rows with png_write_row (no per-frame row array allocation)
  - tells libpng to swap BGR -> RGB using png_set_bgr() (zero-copy)
  - avoids copies when the numpy slice is already C-contiguous; otherwise makes one contiguous copy
- - uses multiprocessing.shared_memory as the image transport (shape: frames, H, W, 3 or 4)
+ - uses multiprocessing.shared_memory as the image transport (shape: frames, H, W, 3)
 
 Requires a matching WriteImages.pxd that declares the libpng symbols used here.
 
@@ -24,8 +24,6 @@ import sys
 cimport numpy as np
 import numpy as np
 
-import gc
-
 from libc.stdio cimport FILE, fopen, fclose, setvbuf, _IOFBF
 from libc.stdint cimport uint8_t, uint32_t
 from libc.stddef cimport size_t
@@ -40,7 +38,7 @@ from WriteImages cimport (
     png_init_io, png_set_IHDR, png_set_compression_level, png_set_compression_strategy,
     png_set_filter, png_write_info, png_write_row, png_write_end,
     png_set_bgr,
-    PNG_COLOR_TYPE_RGB, PNG_ALL_FILTERS, PNG_FILTER_NONE, PNG_FILTER_TYPE_BASE
+    PNG_LIBPNG_VER_STRING, PNG_COLOR_TYPE_RGB, PNG_ALL_FILTERS, PNG_FILTER_NONE, PNG_FILTER_TYPE_BASE
 )
 
 cdef int Z_HUFFMAN_ONLY = 2  # typical zlib constant
@@ -111,7 +109,7 @@ cdef void _write_png_libpng(const char *c_fname,
         if disable_filters:
             png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
         else:
-            png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE)
+            png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_ALL_FILTERS)
 
         # BGR -> RGB swap (zero-copy)
         png_set_bgr(png_ptr)
